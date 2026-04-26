@@ -76,8 +76,13 @@ _TITLE_SUFFIXES = [
 mcp = FastMCP(
     "illyt-downloader",
     instructions=(
-        "Music downloader: give me a YouTube URL, playlist link, song title, "
-        "or album name and I'll download the audio with correct metadata and album art."
+        "Download music and audio. Use this tool when the user asks to download "
+        "a song, track, album, playlist, or YouTube/YouTube Music URL. "
+        "Handles requests like 'download [song] by [artist]', "
+        "'download [album] album by [artist]', 'download this URL', "
+        "'get me [song/album]', or 'rip audio from [URL]'. "
+        "Downloads audio with correct metadata (artist, title, album, track number, genre) "
+        "and embedded album art. Supports mp3, m4a, flac, opus, and wav."
     ),
 )
 
@@ -150,14 +155,31 @@ def _itunes_album_tracks(album: str, artist: str = "") -> list[dict]:
             if not albums:
                 return []
 
-            # Pick the album whose artist best matches the requested artist
-            chosen = albums[0]
+            # Pick the album whose name AND artist best match
+            album_lower = album.lower()
+            chosen = None
+
+            # First pass: match both album name and artist
             if artist:
                 artist_lower = artist.lower()
                 for a in albums:
-                    if artist_lower in a.get("artistName", "").lower():
+                    a_name = a.get("collectionName", "").lower()
+                    a_artist = a.get("artistName", "").lower()
+                    if album_lower in a_name and artist_lower in a_artist:
                         chosen = a
                         break
+
+            # Second pass: match album name only
+            if not chosen:
+                for a in albums:
+                    a_name = a.get("collectionName", "").lower()
+                    if album_lower in a_name:
+                        chosen = a
+                        break
+
+            # No album name match → return empty so we fall back to Deezer/YouTube
+            if not chosen:
+                return []
 
             collection_id = chosen["collectionId"]
 
@@ -232,15 +254,31 @@ def _deezer_album_tracks(album: str, artist: str = "") -> list[dict]:
             if not albums:
                 return []
 
-            # Pick the album whose artist best matches
-            chosen = albums[0]
+            # Pick the album whose name AND artist best match
+            album_lower = album.lower()
+            chosen = None
+
+            # First pass: match both album name and artist
             if artist:
                 artist_lower = artist.lower()
                 for a in albums:
-                    a_name = a.get("artist", {}).get("name", "")
-                    if artist_lower in a_name.lower():
+                    a_title = a.get("title", "").lower()
+                    a_artist_name = a.get("artist", {}).get("name", "").lower()
+                    if album_lower in a_title and artist_lower in a_artist_name:
                         chosen = a
                         break
+
+            # Second pass: match album name only
+            if not chosen:
+                for a in albums:
+                    a_title = a.get("title", "").lower()
+                    if album_lower in a_title:
+                        chosen = a
+                        break
+
+            # No album name match → return empty so we fall back to YouTube
+            if not chosen:
+                return []
 
             # Verify artist match
             chosen_artist = chosen.get("artist", {}).get("name", "")
@@ -866,7 +904,7 @@ def _download_youtube_single(
                         )
                         if os.path.exists(cover):
                             os.unlink(cover)
-                        result_line += f" (+ album art: {meta_hit.get('collectionName', '')})""
+                        result_line += f" (+ album art: {meta_hit.get('collectionName', '')})"
 
         return f"Downloaded 1 track to {target_dir}:\n{result_line}"
 
