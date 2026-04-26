@@ -191,6 +191,133 @@ def _release_year(date_str: str) -> str | None:
     return None
 
 
+# ── Deezer API helpers (free, no key required) ─────────────────────────────
+
+
+def _deezer_search(query: str, limit: int = 1) -> list[dict]:
+    """Search Deezer for tracks. Returns raw Deezer result dicts."""
+    try:
+        with httpx.Client(timeout=10) as client:
+            resp = client.get(
+                "https://api.deezer.com/search",
+                params={"q": query, "limit": limit},
+            )
+            if resp.status_code == 200:
+                return resp.json().get("data", [])
+    except Exception:
+        pass
+    return []
+
+
+def _deezer_lookup(query: str) -> dict | None:
+    """Return first Deezer track hit or None."""
+    hits = _deezer_search(query, limit=1)
+    return hits[0] if hits else None
+
+
+def _deezer_album_tracks(album: str, artist: str = "") -> list[dict]:
+    """Search Deezer for an album, fetch its tracks.
+    Returns list of track dicts with fields normalised to iTunes-like keys
+    so the rest of the code can use either source interchangeably."""
+    query = f"{artist} {album}".strip()
+    try:
+        with httpx.Client(timeout=10) as client:
+            resp = client.get(
+                "https://api.deezer.com/search/album",
+                params={"q": query, "limit": 10},
+            )
+            if resp.status_code != 200:
+                return []
+            albums = resp.json().get("data", [])
+            if not albums:
+                return []
+
+            # Pick the album whose artist best matches
+            chosen = albums[0]
+            if artist:
+                artist_lower = artist.lower()
+                for a in albums:
+                    a_name = a.get("artist", {}).get("name", "")
+                    if artist_lower in a_name.lower():
+                        chosen = a
+                        break
+
+            # Verify artist match
+            chosen_artist = chosen.get("artist", {}).get("name", "")
+            if artist and artist.lower() not in chosen_artist.lower() and chosen_artist.lower() not in artist.lower():
+                return []
+
+            album_id = chosen["id"]
+            album_title = chosen.get("title", album)
+            cover_xl = chosen.get("cover_xl", chosen.get("cover_big", ""))
+
+            # Fetch tracks
+            resp2 = client.get(f"https://api.deezer.com/album/{album_id}/tracks")
+            if resp2.status_code != 200:
+                return []
+            tracks_data = resp2.json().get("data", [])
+
+            # Also fetch full album info for genre/date
+            resp3 = client.get(f"https://api.deezer.com/album/{album_id}")
+            album_info = resp3.json() if resp3.status_code == 200 else {}
+            genre_name = ""
+            if album_info.get("genres", {}).get("data"):
+                genre_name = album_info["genres"]["data"][0].get("name", "")
+            release_date = album_info.get("release_date", "")
+
+            # Normalise to iTunes-like keys for compatibility
+            normalised = []
+            for t in tracks_data:
+                normalised.append({
+                    "trackName": t.get("title", ""),
+                    "artistName": t.get("artist", {}).get("name", chosen_artist),
+                    "collectionName": album_title,
+                    "trackNumber": t.get("track_position"),
+                    "discNumber": t.get("disk_number", 1),
+                    "primaryGenreName": genre_name,
+                    "releaseDate": release_date,
+                    "artworkUrl100": cover_xl,  # already hi-res
+                    "_source": "deezer",
+                })
+            return normalised
+    except Exception:
+        return []
+
+
+def _deezer_to_itunes_format(hit: dict) -> dict:
+    """Convert a Deezer track result to iTunes-like dict for interoperability."""
+    return {
+        "trackName": hit.get("title", ""),
+        "artistName": hit.get("artist", {}).get("name", ""),
+        "collectionName": hit.get("album", {}).get("title", ""),
+        "artworkUrl100": hit.get("album", {}).get("cover_xl", hit.get("album", {}).get("cover_big", "")),
+        "primaryGenreName": "",  # not in search results
+        "releaseDate": "",
+        "trackNumber": None,
+        "discNumber": None,
+        "_source": "deezer",
+    }
+
+
+def _metadata_lookup(query: str) -> dict | None:
+    """Unified metadata lookup: try iTunes first, fall back to Deezer."""
+    hit = _itunes_lookup(query)
+    if hit:
+        return hit
+    dz = _deezer_lookup(query)
+    if dz:
+        return _deezer_to_itunes_format(dz)
+    return None
+
+
+def _album_tracks_lookup(album: str, artist: str = "") -> list[dict]:
+    """Unified album tracks lookup: try iTunes first, fall back to Deezer."""
+    tracks = _itunes_album_tracks(album, artist)
+    if tracks:
+        return tracks
+    return _deezer_album_tracks(album, artist)
+
+
 # ── Cover art download + square-crop (exact backend flow) ──────────────────
 
 
@@ -608,11 +735,16 @@ def _yt_album_playlist(album: str, artist: str = "") -> list[dict] | None:
     return tracks if tracks else None
 
 
-def _itunes_album_art_for_track(artist: str, title: str) -> str | None:
-    """Get the album art URL for a specific track, verifying the artist matches."""
-    hit = _itunes_lookup(f"{artist} {title}")
+def _metadata_art_for_track(artist: str, title: str) -> str | None:
+    """Get the album art URL for a specific track, verifying the artist matches.
+    Tries iTunes first, then Deezer."""
+    hit = _metadata_lookup(f"{artist} {title}")
     if hit and artist.lower() in hit.get("artistName", "").lower():
-        return _artwork_hires(hit.get("artworkUrl100", ""))
+        art = hit.get("artworkUrl100", "")
+        # Deezer results already have hi-res URLs; iTunes needs swap
+        if hit.get("_source") == "deezer":
+            return art if art else None
+        return _artwork_hires(art) if art else None
     return None
 
 
@@ -707,10 +839,11 @@ def _download_youtube_single(
 
         result_line = f"✓ {raw_title}"
 
-        # Enrich with iTunes album art (verify artist matches)
-        itunes = _itunes_lookup(f"{artist_q} {title_q}")
-        if itunes and artist_q.lower() in itunes.get("artistName", "").lower():
-            artwork = _artwork_hires(itunes.get("artworkUrl100", ""))
+        # Enrich with album art from iTunes/Deezer (verify artist matches)
+        meta_hit = _metadata_lookup(f"{artist_q} {title_q}")
+        if meta_hit and artist_q.lower() in meta_hit.get("artistName", "").lower():
+            raw_art = meta_hit.get("artworkUrl100", "")
+            artwork = raw_art if meta_hit.get("_source") == "deezer" else _artwork_hires(raw_art)
             if artwork:
                 candidates = glob.glob(
                     str(target_dir / f"*{_safe_filename(title_q)}*.{audio_format}")
@@ -723,17 +856,17 @@ def _download_youtube_single(
                     if cover:
                         _embed_album_art(
                             audio_file, cover,
-                            artist=itunes.get("artistName", artist_q),
-                            title=itunes.get("trackName", title_q),
-                            album=itunes.get("collectionName", ""),
-                            track_number=itunes.get("trackNumber"),
-                            genre=itunes.get("primaryGenreName"),
-                            date=_release_year(itunes.get("releaseDate", "")),
-                            disc=itunes.get("discNumber"),
+                            artist=meta_hit.get("artistName", artist_q),
+                            title=meta_hit.get("trackName", title_q),
+                            album=meta_hit.get("collectionName", ""),
+                            track_number=meta_hit.get("trackNumber"),
+                            genre=meta_hit.get("primaryGenreName"),
+                            date=_release_year(meta_hit.get("releaseDate", "")),
+                            disc=meta_hit.get("discNumber"),
                         )
                         if os.path.exists(cover):
                             os.unlink(cover)
-                        result_line += f" (+ album art: {itunes.get('collectionName', '')})"
+                        result_line += f" (+ album art: {meta_hit.get('collectionName', '')})""
 
         return f"Downloaded 1 track to {target_dir}:\n{result_line}"
 
@@ -782,22 +915,23 @@ def _download_youtube_playlist(
 
     album_name = playlist_title or "Unknown Album"
 
-    # Try to get album art from iTunes using known tracks (try several)
+    # Try to get album art from iTunes/Deezer using known tracks (try several)
     cover_url = None
     album_genre = None
     album_date = None
     if album_artist and track_titles:
         for _, a, t in track_titles:
             if a.strip().lower() == album_artist.lower():
-                hit = _itunes_lookup(f"{album_artist} {t}")
+                hit = _metadata_lookup(f"{album_artist} {t}")
                 if hit and album_artist.lower() in hit.get("artistName", "").lower():
-                    cover_url = _artwork_hires(hit.get("artworkUrl100", ""))
+                    raw_art = hit.get("artworkUrl100", "")
+                    cover_url = raw_art if hit.get("_source") == "deezer" else _artwork_hires(raw_art)
                     album_genre = hit.get("primaryGenreName")
                     album_date = _release_year(hit.get("releaseDate", ""))
-                    # Use iTunes album name if it looks right
-                    itunes_album = hit.get("collectionName", "")
-                    if itunes_album:
-                        album_name = itunes_album
+                    # Use metadata album name if it looks right
+                    meta_album = hit.get("collectionName", "")
+                    if meta_album:
+                        album_name = meta_album
                     break
                 # Keep trying other tracks if this one didn't match
 
@@ -871,8 +1005,8 @@ def download_song(
 
     search_query = f"{artist} {query}".strip()
 
-    # 1. iTunes metadata (verify artist matches when artist is provided)
-    itunes = _itunes_lookup(search_query)
+    # 1. Metadata lookup (iTunes → Deezer fallback)
+    itunes = _metadata_lookup(search_query)
     meta_artist = artist
     meta_title = query
     meta_album = ""
@@ -977,8 +1111,8 @@ def download_album(
         audio_format: Audio codec (mp3, m4a, opus, flac, wav)
         quality: Audio quality (e.g. 192, 320)
     """
-    # ── Try iTunes first ──
-    itunes_tracks = _itunes_album_tracks(album, artist)
+    # ── Try iTunes/Deezer first ──
+    itunes_tracks = _album_tracks_lookup(album, artist)
 
     if itunes_tracks:
         return _download_album_from_itunes(
@@ -994,16 +1128,16 @@ def download_album(
         target_dir = DOWNLOAD_ROOT / folder_name
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Get album art from iTunes via known tracks (try several)
+        # Get album art from iTunes/Deezer via known tracks (try several)
         cover_url = None
         album_genre = None
         album_date = None
         for yt_track in yt_tracks:
             t = yt_track["title"]
             _, clean_t = _parse_artist_title(t)
-            cover_url = _itunes_album_art_for_track(album_artist, clean_t)
+            cover_url = _metadata_art_for_track(album_artist, clean_t)
             if cover_url:
-                hit = _itunes_lookup(f"{album_artist} {clean_t}")
+                hit = _metadata_lookup(f"{album_artist} {clean_t}")
                 if hit:
                     album_genre = hit.get("primaryGenreName")
                     album_date = _release_year(hit.get("releaseDate", ""))
